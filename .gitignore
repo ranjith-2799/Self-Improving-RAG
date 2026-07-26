@@ -31,3 +31,12 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Corpus documents — keep the folder structure, READMEs, and question files,
+# but never commit the actual source documents (large / licensing concerns).
+corpus/**/*.pdf
+corpus/**/*.docx
+corpus/**/*.doc
+corpus/**/*.txt
+corpus/**/*.html
+corpus/**/*.zip

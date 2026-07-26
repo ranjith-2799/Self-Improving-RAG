@@ -1,0 +1,35 @@
+# ============================================================================
+#  BACKEND DEPENDENCIES  —  Phase 0 (Setup) + Phase 1 (Document Ingestion)
+#  Self-Improving RAG Pipeline
+# ----------------------------------------------------------------------------
+#  REQUIRES PYTHON 3.11  (newer versions lack pre-built wheels for some libs
+#  and try to compile from C++ source, which fails without build tools).
+#
+#  Setup (run once, from the backend/ folder):
+#      py -3.11 -m venv venv
+#      venv\Scripts\activate            (Windows PowerShell)
+#      python --version                 (should print 3.11.x)
+#      pip install -r requirements.txt
+# ============================================================================
+
+# ---- Phase 0: MLOps tooling ------------------------------------------------
+mlflow                  # Experiment tracking UI — Phase 0 verifies it launches
+
+# ---- Phase 1: API framework & server ---------------------------------------
+fastapi                 # Async web framework — defines the REST endpoints
+uvicorn[standard]       # ASGI server that actually runs the FastAPI app
+python-multipart        # Lets FastAPI handle file uploads (/upload)
+python-dotenv           # Loads secrets (Supabase keys) from a .env file
+
+# ---- Phase 1: Database (Supabase + pgvector) -------------------------------
+supabase                # Official Supabase Python client (auth + REST + storage)
+psycopg2-binary         # PostgreSQL driver — direct SQL + pgvector search
+pgvector                # Python bindings for the pgvector column type
+
+# ---- Phase 1: Document processing (text extraction) ------------------------
+pymupdf                 # Extracts text from PDF files (imported as 'fitz')
+python-docx             # Extracts text from Word .docx files
+pandas                  # Reads .csv files (and general data wrangling)
+
+# ---- Phase 1: Embeddings ---------------------------------------------------
+sentence-transformers   # Local embedder all-MiniLM-L6-v2 (384-dim, free)

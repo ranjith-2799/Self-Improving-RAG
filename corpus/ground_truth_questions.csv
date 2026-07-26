@@ -1,0 +1,51 @@
+id,corpus,question,source_document,expected_answer_keywords,status
+1,banking,"What documents are accepted as officially valid documents (OVDs) for KYC when opening a savings account?",TODO_add_real_filename.pdf,"Aadhaar; PAN; passport; voter ID; driving licence",EXAMPLE_verify_against_your_pdf
+2,banking,"How is interest on a domestic savings bank account calculated?",TODO_add_real_filename.pdf,"daily balance; quarterly; interest rate",EXAMPLE_verify_against_your_pdf
+3,banking,"What is the minimum tenure for a fixed deposit to earn interest?",TODO_add_real_filename.pdf,"7 days; minimum tenure; term deposit",EXAMPLE_verify_against_your_pdf
+4,banking,"What additional interest rate is offered to senior citizens on term deposits?",TODO_add_real_filename.pdf,"senior citizen; additional; 0.50 percent",EXAMPLE_verify_against_your_pdf
+5,banking,"What is the customer's liability for an unauthorized electronic banking transaction reported within three days?",TODO_add_real_filename.pdf,"zero liability; reported; three working days",EXAMPLE_verify_against_your_pdf
+6,banking,"What is the procedure to report and block a lost debit card?",TODO_add_real_filename.pdf,"toll-free; block; hotlisting; report",EXAMPLE_verify_against_your_pdf
+7,banking,"How frequently must KYC records be periodically updated for a high-risk customer?",TODO_add_real_filename.pdf,"periodic updation; two years; high risk",EXAMPLE_verify_against_your_pdf
+8,banking,"What charges apply when a cheque is returned due to insufficient funds?",TODO_add_real_filename.pdf,"cheque return; charges; insufficient funds",EXAMPLE_verify_against_your_pdf
+9,banking,"What are the operating hours and value limits for NEFT and RTGS transfers?",TODO_add_real_filename.pdf,"24x7; NEFT; RTGS; 2 lakh minimum",EXAMPLE_verify_against_your_pdf
+10,banking,"What is the nomination facility for bank deposit accounts?",TODO_add_real_filename.pdf,"nomination; nominee; deposit; DA1 form",EXAMPLE_verify_against_your_pdf
+11,banking,"When is a savings account classified as dormant or inactive?",TODO_add_real_filename.pdf,"inoperative; dormant; two years; no transaction",EXAMPLE_verify_against_your_pdf
+12,banking,"What is the escalation path to the Banking Ombudsman for an unresolved complaint?",TODO_add_real_filename.pdf,"grievance; 30 days; Banking Ombudsman; escalation",EXAMPLE_verify_against_your_pdf
+13,banking,"What is the bank's liability for the contents of a safe deposit locker?",TODO_add_real_filename.pdf,"locker; liability; 100 times; rent",EXAMPLE_verify_against_your_pdf
+14,banking,"Are prepayment or foreclosure charges allowed on a floating-rate loan?",TODO_add_real_filename.pdf,"foreclosure; prepayment; floating rate; no charges",EXAMPLE_verify_against_your_pdf
+15,banking,"What is the requirement for two-factor authentication on online card transactions?",TODO_add_real_filename.pdf,"additional factor authentication; OTP; two-factor",EXAMPLE_verify_against_your_pdf
+16,banking,"At what interest income threshold is TDS deducted on fixed deposits?",TODO_add_real_filename.pdf,"TDS; 40000; 10 percent; interest",EXAMPLE_verify_against_your_pdf
+17,banking,"What is the moratorium period available on an education loan?",TODO_add_real_filename.pdf,"moratorium; course period; one year; repayment",EXAMPLE_verify_against_your_pdf
+18,banking,"What is the difference between NRE and NRO accounts?",TODO_add_real_filename.pdf,"NRE; NRO; repatriable; non-resident",EXAMPLE_verify_against_your_pdf
+19,banking,"When is PAN mandatory for a cash deposit transaction?",TODO_add_real_filename.pdf,"PAN; 50000; cash deposit; mandatory",EXAMPLE_verify_against_your_pdf
+20,banking,"What are the categories that qualify under priority sector lending?",TODO_add_real_filename.pdf,"priority sector; agriculture; MSME; weaker sections",EXAMPLE_verify_against_your_pdf
+21,banking,"What is the overdraft facility available on a premium current account?",TODO_add_real_filename.pdf,"overdraft; current account; limit; facility",EXAMPLE_verify_against_your_pdf
+22,banking,"What is the penalty for non-maintenance of minimum average balance?",TODO_add_real_filename.pdf,"minimum balance; penalty; non-maintenance; charges",EXAMPLE_verify_against_your_pdf
+23,banking,"How can a customer close a credit card and what is the cooling period?",TODO_add_real_filename.pdf,"card closure; seven working days; cooling period",EXAMPLE_verify_against_your_pdf
+24,banking,"What disclosures must a bank make before sanctioning a home loan?",TODO_add_real_filename.pdf,"home loan; interest rate; annual percentage rate; disclosure",EXAMPLE_verify_against_your_pdf
+25,banking,"What is the grievance redressal turnaround time for a customer complaint?",TODO_add_real_filename.pdf,"complaint; resolution; 30 days; turnaround",EXAMPLE_verify_against_your_pdf
+26,medical,"What blood pressure threshold is used to diagnose hypertension in adults?",TODO_add_real_filename.pdf,"140/90; hypertension; systolic; diastolic",EXAMPLE_verify_against_your_pdf
+27,medical,"What is the recommended first-line pharmacological treatment for type 2 diabetes?",TODO_add_real_filename.pdf,"metformin; first-line; type 2 diabetes",EXAMPLE_verify_against_your_pdf
+28,medical,"What are the contraindications for the drug in patients with renal impairment?",TODO_add_real_filename.pdf,"renal impairment; contraindication; dose adjustment",EXAMPLE_verify_against_your_pdf
+29,medical,"What is the standard treatment regimen and duration for drug-sensitive tuberculosis?",TODO_add_real_filename.pdf,"six months; isoniazid; rifampicin; regimen",EXAMPLE_verify_against_your_pdf
+30,medical,"What is the recommended childhood immunization schedule for measles?",TODO_add_real_filename.pdf,"measles; MMR; 9 months; immunization",EXAMPLE_verify_against_your_pdf
+31,medical,"What is the stepwise management approach for asthma control?",TODO_add_real_filename.pdf,"inhaled corticosteroid; reliever; stepwise; asthma",EXAMPLE_verify_against_your_pdf
+32,medical,"What iron supplementation is advised for maternal anemia in pregnancy?",TODO_add_real_filename.pdf,"iron folic acid; anemia; pregnancy; supplementation",EXAMPLE_verify_against_your_pdf
+33,medical,"At what LDL cholesterol level is statin therapy recommended?",TODO_add_real_filename.pdf,"LDL; statin; cardiovascular risk; threshold",EXAMPLE_verify_against_your_pdf
+34,medical,"What screening tool is recommended for depression in primary care?",TODO_add_real_filename.pdf,"PHQ-9; depression; screening; primary care",EXAMPLE_verify_against_your_pdf
+35,medical,"How is obesity classified using body mass index (BMI)?",TODO_add_real_filename.pdf,"BMI; 30; obesity; classification",EXAMPLE_verify_against_your_pdf
+36,medical,"What are the early warning signs of a stroke?",TODO_add_real_filename.pdf,"FAST; face; arm; speech; time",EXAMPLE_verify_against_your_pdf
+37,medical,"What are the key hand hygiene moments for infection control?",TODO_add_real_filename.pdf,"five moments; hand hygiene; infection control",EXAMPLE_verify_against_your_pdf
+38,medical,"What antibiotic prophylaxis is recommended before surgery?",TODO_add_real_filename.pdf,"surgical prophylaxis; antibiotic; before incision",EXAMPLE_verify_against_your_pdf
+39,medical,"What isolation guidance applies to a confirmed COVID-19 case?",TODO_add_real_filename.pdf,"isolation; COVID-19; days; symptoms",EXAMPLE_verify_against_your_pdf
+40,medical,"What is the recommended approach to opioid pain management?",TODO_add_real_filename.pdf,"opioid; pain; lowest effective dose; review",EXAMPLE_verify_against_your_pdf
+41,technical,"What is the difference between path parameters and query parameters in FastAPI?",TODO_add_real_filename.pdf,"path parameter; query parameter; URL; default",EXAMPLE_verify_against_your_pdf
+42,technical,"How do you define a request body using a Pydantic model in FastAPI?",TODO_add_real_filename.pdf,"Pydantic; BaseModel; request body; type hint",EXAMPLE_verify_against_your_pdf
+43,technical,"How does dependency injection work with Depends in FastAPI?",TODO_add_real_filename.pdf,"Depends; dependency injection; reusable",EXAMPLE_verify_against_your_pdf
+44,technical,"How do you configure CORS middleware in a FastAPI application?",TODO_add_real_filename.pdf,"CORSMiddleware; allow_origins; add_middleware",EXAMPLE_verify_against_your_pdf
+45,technical,"What is a response_model and how is it used in FastAPI?",TODO_add_real_filename.pdf,"response_model; serialization; filtering; output",EXAMPLE_verify_against_your_pdf
+46,technical,"How do you create and activate a Python virtual environment?",TODO_add_real_filename.pdf,"venv; activate; python -m venv; isolation",EXAMPLE_verify_against_your_pdf
+47,technical,"What is the syntax for a list comprehension in Python?",TODO_add_real_filename.pdf,"list comprehension; for; expression; brackets",EXAMPLE_verify_against_your_pdf
+48,technical,"How do async and await work for asynchronous functions in Python?",TODO_add_real_filename.pdf,"async def; await; coroutine; event loop",EXAMPLE_verify_against_your_pdf
+49,technical,"How is exception handling done with try and except in Python?",TODO_add_real_filename.pdf,"try; except; raise; exception",EXAMPLE_verify_against_your_pdf
+50,technical,"What is a Python decorator and how is it applied to a function?",TODO_add_real_filename.pdf,"decorator; @ syntax; wrapper; function",EXAMPLE_verify_against_your_pdf
