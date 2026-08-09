@@ -12,6 +12,13 @@
 #    * load_settings()       -> loads & validates configuration from the .env
 #    * get_embedding_model() -> loads the Sentence-Transformers model ONCE
 #    * embed_texts()/embed_text() -> produce 384-dim embedding vectors
+#    * get_cross_encoder()/rerank() -> Phase 2 cross-encoder re-ranking
+#    * get_groq_client()/groq_generate()/generate_answer() -> Groq LLM calls
+#    * rewrite_query() -> F1 query rewriting / HyDE (toggleable)
+#    * fuse_candidates()/assemble_context() -> hybrid fusion + context assembly
+#    * extract_citations() -> F4 answer->chunk citation spans
+#    * estimate_tokens()/estimate_cost()/ms_since() -> F5 cost & latency
+#    * build_cache_key()/get_response_cache() -> F8 cache key + LRU cache
 #    * extract_text()/extract_document() -> per-file-type text extraction
 #    * normalize_whitespace() -> clean extracted text
 #    * chunk_segments()/chunk_text() -> split text into overlapping chunks
@@ -24,19 +31,32 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import io
+import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from dotenv import find_dotenv, load_dotenv
+from tenacity import (
+    Retrying,
+    before_sleep_log,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 if TYPE_CHECKING:  # import only for type hints; avoids importing torch at runtime
-    from sentence_transformers import SentenceTransformer
+    from sentence_transformers import CrossEncoder, SentenceTransformer
 
 # -----------------------------------------------------------------------------
 # Logging
@@ -304,6 +324,861 @@ def embed_text(text: str) -> List[float]:
     if text is None:
         raise ValueError("embed_text() received None")
     return embed_texts([text])[0]
+
+
+# -----------------------------------------------------------------------------
+# Cross-encoder re-ranking (Phase 2)
+# -----------------------------------------------------------------------------
+# After hybrid fusion produces candidate chunks, a cross-encoder scores each
+# (query, chunk) pair jointly for a much sharper relevance signal than the
+# bi-encoder embeddings alone. Free, local, and loaded once as a singleton.
+CROSS_ENCODER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+class RerankError(RuntimeError):
+    """Raised when the cross-encoder fails to load or score."""
+
+
+@lru_cache(maxsize=1)
+def get_cross_encoder() -> "CrossEncoder":
+    """Load and return the cross-encoder re-ranker as a process-wide singleton.
+
+    The heavy ``sentence_transformers`` import is done inside the function so
+    importing :mod:`helper` stays cheap. ``lru_cache`` guarantees a single load.
+    On first ever run the model (~80 MB) is downloaded and cached locally.
+
+    Returns:
+        The loaded :class:`~sentence_transformers.CrossEncoder`.
+
+    Raises:
+        RerankError: If the model cannot be loaded.
+    """
+    from sentence_transformers import CrossEncoder
+
+    log.info(
+        "Loading cross-encoder re-ranker '%s' (first run downloads ~80 MB)...",
+        CROSS_ENCODER_MODEL_NAME,
+    )
+    try:
+        model = CrossEncoder(CROSS_ENCODER_MODEL_NAME)
+    except Exception as exc:  # network error, corrupt cache, OOM, etc.
+        log.error("Failed to load cross-encoder '%s': %s", CROSS_ENCODER_MODEL_NAME, exc)
+        raise RerankError(
+            f"Could not load cross-encoder '{CROSS_ENCODER_MODEL_NAME}': {exc}"
+        ) from exc
+
+    log.info("Cross-encoder re-ranker '%s' loaded", CROSS_ENCODER_MODEL_NAME)
+    return model
+
+
+def rerank(
+    query: str,
+    candidates: List[dict],
+    top_k: Optional[int] = None,
+    text_key: str = "content",
+) -> List[dict]:
+    """Re-score candidate chunks against a query with the cross-encoder.
+
+    Each candidate dict is copied, annotated with a ``rerank_score`` float, and
+    the list is returned sorted by that score in descending order (most relevant
+    first). Optionally truncated to the ``top_k`` best.
+
+    Args:
+        query: The user query (or rewritten query).
+        candidates: List of candidate dicts (e.g. from hybrid retrieval); each
+            must contain the text under ``text_key``.
+        top_k: If given (> 0), keep only this many top results.
+        text_key: The dict key holding each candidate's text (default ``content``).
+
+    Returns:
+        A new list of candidate dicts, each with a ``rerank_score``, sorted best
+        first. An empty input yields an empty list.
+
+    Raises:
+        ValueError: If ``query`` is empty/whitespace.
+        RerankError: If the model fails to load or score.
+    """
+    # Edge case: a query is always required to score pairs.
+    if query is None or not str(query).strip():
+        raise ValueError("rerank() requires a non-empty query")
+
+    # Edge case: nothing to score -> return early (also avoids a model load).
+    if not candidates:
+        log.debug("rerank() called with no candidates; returning []")
+        return []
+
+    model = get_cross_encoder()
+
+    # Build (query, text) pairs; a missing/None text becomes "" so predict works.
+    pairs = [(query, (candidate.get(text_key) or "")) for candidate in candidates]
+    try:
+        scores = model.predict(pairs)
+    except Exception as exc:
+        log.error("Cross-encoder prediction failed for %d pair(s): %s", len(pairs), exc)
+        raise RerankError(f"Re-ranking failed: {exc}") from exc
+
+    # Attach scores to copies (don't mutate the caller's dicts) and sort.
+    reranked = []
+    for candidate, score in zip(candidates, scores):
+        item = dict(candidate)
+        item["rerank_score"] = float(score)
+        reranked.append(item)
+    reranked.sort(key=lambda c: c["rerank_score"], reverse=True)
+
+    # Edge case: top_k given -> truncate; None / <= 0 -> keep all.
+    if top_k is not None and top_k > 0:
+        reranked = reranked[:top_k]
+
+    log.debug(
+        "Re-ranked %d candidate(s); top rerank_score=%.4f",
+        len(reranked),
+        reranked[0]["rerank_score"] if reranked else float("nan"),
+    )
+    return reranked
+
+
+# -----------------------------------------------------------------------------
+# LLM generation (Groq)
+# -----------------------------------------------------------------------------
+# Groq serves open models (Llama 3 / Mixtral) over an OpenAI-compatible API.
+# The model is configurable via the GROQ_MODEL env var. Transient failures
+# (rate limit, timeout, connection, 5xx) are retried with exponential backoff;
+# permanent failures (bad key, oversized request) fail fast.
+DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+_GROQ_MAX_ATTEMPTS = 4
+
+# Default system prompt for grounded, refusal-aware answering.
+_ANSWER_SYSTEM_PROMPT = (
+    "You are a precise assistant for a retrieval-augmented question-answering "
+    "system. Answer the user's question using ONLY the provided context. If the "
+    "answer is not contained in the context, say you don't know rather than "
+    "guessing. Be concise, factual, and do not invent sources."
+)
+
+
+class GroqError(RuntimeError):
+    """Raised when a Groq call cannot be completed (config or API failure)."""
+
+
+def get_groq_model() -> str:
+    """Return the Groq model id (``GROQ_MODEL`` env var, or the default)."""
+    return os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+
+
+@lru_cache(maxsize=1)
+def get_groq_client():
+    """Create and return the Groq client as a process-wide singleton.
+
+    The ``groq`` package is imported lazily so importing :mod:`helper` for the
+    logger/settings stays cheap.
+
+    Returns:
+        A configured ``groq.Groq`` client.
+
+    Raises:
+        GroqError: If ``GROQ_API_KEY`` is missing or the client cannot init.
+    """
+    from groq import Groq
+
+    settings = load_settings()
+    # Edge case: no API key configured -> fail with a clear message.
+    if not settings.groq_api_key:
+        raise GroqError("GROQ_API_KEY is not set in the environment/.env")
+
+    try:
+        client = Groq(api_key=settings.groq_api_key)
+    except Exception as exc:
+        raise GroqError(f"Could not initialise Groq client: {exc}") from exc
+
+    log.info("Groq client initialised (default model: %s)", get_groq_model())
+    return client
+
+
+def _is_retryable_groq_error(exc: BaseException) -> bool:
+    """Return True for transient Groq errors worth retrying.
+
+    Rate-limit (429), connection, timeout, and 5xx server errors are retryable;
+    authentication and bad-request errors are not. The groq error classes are
+    imported lazily and matched by class name to avoid a hard import here.
+    """
+    name = type(exc).__name__
+    return name in (
+        "RateLimitError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "APIStatusError",
+    )
+
+
+def _groq_chat_completion(messages, model: str, temperature: float, max_tokens: int):
+    """Call Groq chat completion with tenacity retries on transient errors."""
+    client = get_groq_client()
+    retryer = Retrying(
+        reraise=True,
+        stop=stop_after_attempt(_GROQ_MAX_ATTEMPTS),
+        wait=wait_exponential(multiplier=1, min=2, max=20),
+        retry=retry_if_exception(_is_retryable_groq_error),
+        before_sleep=before_sleep_log(log, logging.WARNING),
+    )
+    return retryer(
+        lambda: client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    )
+
+
+def groq_generate(
+    messages: List[dict],
+    *,
+    model: Optional[str] = None,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+) -> dict:
+    """Run a Groq chat completion and return the text plus token usage.
+
+    Args:
+        messages: Chat messages as ``[{"role": ..., "content": ...}, ...]``.
+        model: Model id override (defaults to :func:`get_groq_model`).
+        temperature: Sampling temperature.
+        max_tokens: Maximum tokens to generate.
+
+    Returns:
+        ``{"text", "model", "finish_reason", "prompt_tokens",
+        "completion_tokens", "total_tokens"}``.
+
+    Raises:
+        ValueError: If ``messages`` is empty.
+        GroqError: On auth failure, oversized context, exhausted retries, an
+            empty completion, or any other API error.
+    """
+    if not messages:
+        raise ValueError("groq_generate() requires at least one message")
+
+    resolved_model = model or get_groq_model()
+
+    try:
+        completion = _groq_chat_completion(messages, resolved_model, temperature, max_tokens)
+    except Exception as exc:
+        # Classify by error type name for a clearer message (no hard import).
+        name = type(exc).__name__
+        if "Authentication" in name:
+            raise GroqError("Groq authentication failed - check GROQ_API_KEY") from exc
+        if "BadRequest" in name:
+            raise GroqError(f"Groq rejected the request (context too long?): {exc}") from exc
+        if "RateLimit" in name:
+            raise GroqError(f"Groq rate limit exceeded after retries: {exc}") from exc
+        raise GroqError(f"Groq generation failed: {exc}") from exc
+
+    # Edge case: a response with no choices or empty content.
+    choice = completion.choices[0] if getattr(completion, "choices", None) else None
+    text = (choice.message.content or "").strip() if choice and choice.message else ""
+    if not text:
+        raise GroqError("Groq returned an empty completion")
+
+    usage = getattr(completion, "usage", None)
+    result = {
+        "text": text,
+        "model": resolved_model,
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "total_tokens": getattr(usage, "total_tokens", None),
+    }
+    log.debug(
+        "Groq generated %s token(s) with %s",
+        result["total_tokens"],
+        resolved_model,
+    )
+    return result
+
+
+def generate_answer(
+    question: str,
+    context: str,
+    *,
+    system_prompt: Optional[str] = None,
+    model: Optional[str] = None,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+) -> dict:
+    """Generate a grounded answer to a question from retrieved context.
+
+    Builds a system+user message pair (instructing the model to answer only
+    from the context and to refuse when unsure) and calls :func:`groq_generate`.
+
+    Args:
+        question: The user question.
+        context: The assembled retrieval context.
+        system_prompt: Optional override of the default grounded-answer prompt.
+        model/temperature/max_tokens: Passed through to :func:`groq_generate`.
+
+    Returns:
+        The :func:`groq_generate` result dict (``text`` holds the answer).
+
+    Raises:
+        ValueError: If ``question`` is empty/whitespace.
+        GroqError: On any Groq failure (see :func:`groq_generate`).
+    """
+    if not question or not str(question).strip():
+        raise ValueError("generate_answer() requires a non-empty question")
+
+    system = system_prompt or _ANSWER_SYSTEM_PROMPT
+    user = f"Context:\n{context or '(no context provided)'}\n\nQuestion: {question}\n\nAnswer:"
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    return groq_generate(messages, model=model, temperature=temperature, max_tokens=max_tokens)
+
+
+# -----------------------------------------------------------------------------
+# F1 - Query rewriting / HyDE
+# -----------------------------------------------------------------------------
+# Two optional pre-retrieval transforms, both toggleable (so Phase 5 can A/B):
+#   * 'rewrite' -> the LLM rewrites the query for better keyword/semantic recall.
+#   * 'hyde'    -> the LLM writes a hypothetical answer passage; that passage is
+#                  embedded instead of the raw query (Hypothetical Document
+#                  Embeddings). Often improves recall on vague questions.
+# On ANY failure we fall back to the original query so the pipeline never breaks.
+QUERY_REWRITE_METHODS = ("rewrite", "hyde")
+
+_REWRITE_SYSTEM_PROMPT = (
+    "You rewrite a user's search query to maximise document-retrieval quality. "
+    "Expand abbreviations, add key synonyms, and phrase it as a single clear, "
+    "complete question. Return ONLY the rewritten query - no preamble, quotes, "
+    "or explanation."
+)
+_HYDE_SYSTEM_PROMPT = (
+    "You are given a question. Write a short, factual, hypothetical passage "
+    "(2-4 sentences) that would directly answer it, as if excerpted from a "
+    "relevant reference document. Return ONLY the passage - no preamble."
+)
+
+
+def rewrite_query(query: str, *, method: str = "rewrite", enabled: bool = True) -> Dict[str, Any]:
+    """Optionally transform a query for retrieval (F1), with safe fallback.
+
+    Args:
+        query: The original user query.
+        method: ``'rewrite'`` (LLM query rewrite) or ``'hyde'`` (hypothetical
+            answer passage to embed instead of the query).
+        enabled: Master toggle. When ``False`` the query passes through
+            unchanged (this is the A/B "off" arm for Phase 5).
+
+    Returns:
+        A dict::
+
+            {
+              "text": str,               # the text to embed downstream
+              "rewritten": Optional[str],# stored in queries.rewritten_query; None if off/failed
+              "method": Optional[str],   # which method was applied, else None
+            }
+
+    Raises:
+        ValueError: If ``query`` is empty/whitespace, or ``method`` is unknown.
+    """
+    # Edge case: a query is always required.
+    if query is None or not str(query).strip():
+        raise ValueError("rewrite_query() requires a non-empty query")
+
+    # Toggle OFF -> pass the original query straight through (no LLM call).
+    if not enabled:
+        return {"text": query, "rewritten": None, "method": None}
+
+    if method not in QUERY_REWRITE_METHODS:
+        raise ValueError(
+            f"Unknown rewrite method {method!r}; expected one of {QUERY_REWRITE_METHODS}"
+        )
+
+    system = _HYDE_SYSTEM_PROMPT if method == "hyde" else _REWRITE_SYSTEM_PROMPT
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": query},
+    ]
+
+    # Edge case: any LLM failure -> fall back to the original query (never break
+    # the pipeline just because a pre-retrieval nicety failed).
+    try:
+        result = groq_generate(messages, temperature=0.3, max_tokens=256)
+        new_text = (result.get("text") or "").strip()
+    except Exception as exc:
+        log.warning("Query %s failed (%s); falling back to original query", method, exc)
+        return {"text": query, "rewritten": None, "method": None}
+
+    # Edge case: empty LLM output -> fall back.
+    if not new_text:
+        log.warning("Query %s produced empty output; falling back to original", method)
+        return {"text": query, "rewritten": None, "method": None}
+
+    log.debug("Query %s: %r -> %r", method, query, new_text)
+    return {"text": new_text, "rewritten": new_text, "method": method}
+
+
+# -----------------------------------------------------------------------------
+# Hybrid fusion & context assembly (Phase 2)
+# -----------------------------------------------------------------------------
+# fuse_candidates() combines the semantic (pgvector cosine) and keyword
+# (Postgres ts_rank) scores of retrieved chunks into a single ranking using a
+# tunable alpha weight, after min-max normalising each score type so they are
+# comparable. assemble_context() then packs the top chunks into an LLM context
+# window within a character budget, de-duplicating and labelling each block so
+# the answer can cite them (F4).
+DEFAULT_ALPHA = 0.5                    # 0 = keyword-only, 1 = semantic-only
+DEFAULT_CONTEXT_MAX_CHARS = 6000       # rough budget for the assembled context
+
+
+def _min_max_normalize(values: Dict[int, Optional[float]]) -> Dict[int, float]:
+    """Min-max normalise a mapping of index -> score into [0, 1].
+
+    Missing (``None``) scores become 0.0. When every present score is equal
+    (zero range) they all normalise to 1.0 (all equally top). When no scores are
+    present at all, everything is 0.0.
+    """
+    present = [v for v in values.values() if v is not None]
+    if not present:
+        return {k: 0.0 for k in values}
+    low, high = min(present), max(present)
+    span = high - low
+    normalized: Dict[int, float] = {}
+    for key, value in values.items():
+        if value is None:
+            normalized[key] = 0.0
+        elif span == 0:
+            normalized[key] = 1.0
+        else:
+            normalized[key] = (value - low) / span
+    return normalized
+
+
+def fuse_candidates(
+    candidates: List[dict],
+    alpha: float = DEFAULT_ALPHA,
+    sem_key: str = "sem_score",
+    kw_key: str = "kw_score",
+    id_key: str = "chunk_id",
+) -> List[dict]:
+    """Fuse semantic + keyword candidate scores into one ranked list.
+
+    Steps: (1) de-duplicate by ``id_key``, keeping the max of each score type;
+    (2) min-max normalise semantic and keyword scores independently;
+    (3) fuse with ``fused = alpha*sem_norm + (1-alpha)*kw_norm``; (4) sort by
+    ``fused_score`` descending. Input dicts are copied (never mutated).
+
+    Args:
+        candidates: Rows from hybrid retrieval; each may carry ``sem_key`` and/or
+            ``kw_key`` (a missing score is treated as absent).
+        alpha: Semantic weight in ``[0, 1]`` (clamped if out of range).
+        sem_key/kw_key/id_key: Field names for the two scores and the chunk id.
+
+    Returns:
+        A new list of candidate dicts, each annotated with ``sem_norm``,
+        ``kw_norm`` and ``fused_score``, sorted best-first. Empty input -> [].
+    """
+    # Edge case: nothing to fuse.
+    if not candidates:
+        return []
+
+    # Edge case: clamp an out-of-range alpha rather than failing the query.
+    if alpha < 0 or alpha > 1:
+        log.warning("alpha %.3f out of [0,1]; clamping", alpha)
+        alpha = min(1.0, max(0.0, alpha))
+
+    # 1. Merge duplicates by id (a chunk may appear in both result sets).
+    merged: Dict[Any, dict] = {}
+    order: List[Any] = []
+    for candidate in candidates:
+        cid = candidate.get(id_key)
+        # Fall back to object identity when a chunk has no id (defensive).
+        key = cid if cid is not None else id(candidate)
+        if key not in merged:
+            merged[key] = dict(candidate)
+            order.append(key)
+        else:
+            existing = merged[key]
+            for score_key in (sem_key, kw_key):
+                new_value = candidate.get(score_key)
+                old_value = existing.get(score_key)
+                if new_value is not None and (old_value is None or new_value > old_value):
+                    existing[score_key] = new_value
+
+    items = [merged[key] for key in order]
+
+    # 2. Normalise each score type across the merged set.
+    sem_norm = _min_max_normalize({i: items[i].get(sem_key) for i in range(len(items))})
+    kw_norm = _min_max_normalize({i: items[i].get(kw_key) for i in range(len(items))})
+
+    # 3. Fuse.
+    for i, item in enumerate(items):
+        item["sem_norm"] = sem_norm[i]
+        item["kw_norm"] = kw_norm[i]
+        item["fused_score"] = alpha * sem_norm[i] + (1 - alpha) * kw_norm[i]
+
+    # 4. Rank best-first.
+    items.sort(key=lambda c: c["fused_score"], reverse=True)
+
+    log.debug(
+        "Fused %d row(s) -> %d unique candidate(s) (alpha=%.2f)",
+        len(candidates),
+        len(items),
+        alpha,
+    )
+    return items
+
+
+def assemble_context(
+    candidates: List[dict],
+    max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    text_key: str = "content",
+    id_key: str = "chunk_id",
+) -> Dict[str, Any]:
+    """Pack ranked chunks into an LLM context string within a char budget.
+
+    Chunks are consumed in the given order (assumed already relevance-ranked),
+    de-duplicated by ``id_key``, and each is prefixed with a numbered source
+    header ``[n] (filename, p.X):`` so the model can cite it (F4). Adding stops
+    once the budget is reached; the first chunk is always included (truncated if
+    it alone exceeds the budget).
+
+    Args:
+        candidates: Ranked candidate dicts (e.g. re-ranker output).
+        max_chars: Character budget for the assembled context (must be > 0).
+        text_key: Field holding each chunk's text.
+        id_key: Field holding the chunk id (used for de-duplication).
+
+    Returns:
+        ``{"context": str, "used": [candidate, ...], "num_used": int}`` where
+        ``used[i]`` corresponds to source marker ``[i+1]`` in the context.
+
+    Raises:
+        ValueError: If ``max_chars`` <= 0.
+    """
+    if max_chars <= 0:
+        raise ValueError(f"max_chars must be positive, got {max_chars}")
+
+    # Edge case: nothing to assemble.
+    if not candidates:
+        return {"context": "", "used": [], "num_used": 0}
+
+    seen_ids = set()
+    used: List[dict] = []
+    blocks: List[str] = []
+    total = 0
+
+    for candidate in candidates:
+        cid = candidate.get(id_key)
+        if cid is not None and cid in seen_ids:
+            continue  # de-duplicate
+
+        text = (candidate.get(text_key) or "").strip()
+        if not text:
+            continue  # skip empty chunks
+
+        filename = candidate.get("filename", "unknown")
+        page = candidate.get("page_number")
+        source = filename + (f", p.{page}" if page is not None else "")
+        header = f"[{len(used) + 1}] ({source}):\n"
+
+        remaining = max_chars - total
+        # Not enough room left for a meaningful block -> stop.
+        if remaining <= len(header) + 20 and used:
+            break
+
+        block = header + text
+        # Edge case: a single oversized block -> truncate its text to fit.
+        if len(block) > remaining:
+            allowed_text = max(0, remaining - len(header) - 4)
+            block = header + text[:allowed_text].rstrip() + " ..."
+
+        blocks.append(block)
+        total += len(block) + 2  # +2 accounts for the block separator
+        if cid is not None:
+            seen_ids.add(cid)
+        used.append(candidate)
+
+        if total >= max_chars:
+            break
+
+    context = "\n\n".join(blocks)
+    log.debug(
+        "Assembled context: %d chunk(s), %d chars (budget %d)",
+        len(used),
+        len(context),
+        max_chars,
+    )
+    return {"context": context, "used": used, "num_used": len(used)}
+
+
+# -----------------------------------------------------------------------------
+# F4 - Citation extraction (answer -> source chunk spans)
+# -----------------------------------------------------------------------------
+# Maps each answer sentence to the source chunk that best supports it, by word
+# overlap, and records the sentence's character span in the answer. The React UI
+# can then highlight the exact grounded sentence and link it to its source.
+_WORD_RE = re.compile(r"[a-z0-9]+")
+# Split on sentence terminators / newlines while keeping character offsets.
+_SENTENCE_SPAN_RE = re.compile(r"[^.!?\n]+[.!?]?")
+_CITATION_MIN_OVERLAP = 2  # min shared significant words to claim grounding
+
+
+def _significant_tokens(text: str) -> set:
+    """Return the set of lowercase word tokens of length >= 3."""
+    return {w for w in _WORD_RE.findall((text or "").lower()) if len(w) >= 3}
+
+
+def extract_citations(
+    answer: str,
+    used_chunks: List[dict],
+    text_key: str = "content",
+    min_overlap: int = _CITATION_MIN_OVERLAP,
+) -> List[Dict[str, Any]]:
+    """Map answer sentences to their most likely source chunk (F4).
+
+    For each sentence in ``answer``, the chunk with the most shared significant
+    words is chosen (if the overlap meets ``min_overlap``); a citation records
+    the chunk id, filename, and the sentence's ``[start, end)`` character span
+    within the answer.
+
+    Args:
+        answer: The generated answer text.
+        used_chunks: The chunks that were in the LLM context (from
+            :func:`assemble_context`'s ``used`` list).
+        text_key: Field holding each chunk's text.
+        min_overlap: Minimum shared-word count to attribute a sentence.
+
+    Returns:
+        A JSON-serialisable list of ``{chunk_id, filename, start, end}`` dicts
+        (empty when nothing can be grounded).
+    """
+    # Edge cases: nothing to ground or nothing to ground against.
+    if not answer or not answer.strip() or not used_chunks:
+        return []
+
+    answer_len = len(answer)
+    chunk_tokens = [_significant_tokens(chunk.get(text_key, "")) for chunk in used_chunks]
+
+    citations: List[Dict[str, Any]] = []
+    for match in _SENTENCE_SPAN_RE.finditer(answer):
+        raw = match.group()
+        sentence = raw.strip()
+        if not sentence:
+            continue
+
+        sentence_tokens = _significant_tokens(sentence)
+        if not sentence_tokens:
+            continue
+
+        # Find the best-overlapping source chunk.
+        best_index, best_overlap = -1, 0
+        for index, tokens in enumerate(chunk_tokens):
+            overlap = len(sentence_tokens & tokens)
+            if overlap > best_overlap:
+                best_overlap, best_index = overlap, index
+
+        if best_index < 0 or best_overlap < min_overlap:
+            continue  # this sentence could not be grounded -> no citation
+
+        # Character span of the trimmed sentence within the answer (clamped).
+        lead = len(raw) - len(raw.lstrip())
+        trail = len(raw) - len(raw.rstrip())
+        start = max(0, min(match.start() + lead, answer_len))
+        end = max(start, min(match.end() - trail, answer_len))
+
+        source = used_chunks[best_index]
+        citations.append(
+            {
+                "chunk_id": source.get("chunk_id"),
+                "filename": source.get("filename"),
+                "start": start,
+                "end": end,
+            }
+        )
+
+    log.debug("Extracted %d citation(s) from a %d-char answer", len(citations), answer_len)
+    return citations
+
+
+# -----------------------------------------------------------------------------
+# F5 - Cost & latency estimation
+# -----------------------------------------------------------------------------
+# Groq returns real token usage; estimate_tokens() is only a fallback. Costs use
+# an approximate per-million-token price table; unknown models cost 0. Timing
+# helpers standardise millisecond measurement for the per-stage F5 columns.
+_GROQ_PRICING_PER_MILLION = {
+    # model id -> (input $/1M tokens, output $/1M tokens) - approximate.
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "llama-3.3-70b-versatile": (0.59, 0.79),
+}
+
+
+def estimate_tokens(text: str) -> int:
+    """Roughly estimate token count from text (~4 chars/token). Fallback only."""
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+def estimate_cost(
+    model: str,
+    prompt_tokens: Optional[int],
+    completion_tokens: Optional[int],
+) -> float:
+    """Estimate the USD cost of a generation from token counts.
+
+    Args:
+        model: The model id used.
+        prompt_tokens: Prompt (input) tokens; ``None`` treated as 0.
+        completion_tokens: Completion (output) tokens; ``None`` treated as 0.
+
+    Returns:
+        Estimated cost in USD (0.0 for an unknown model - no pricing).
+    """
+    pricing = _GROQ_PRICING_PER_MILLION.get(model)
+    if not pricing:
+        # Edge case: unknown model -> no pricing info -> 0.
+        return 0.0
+    input_rate, output_rate = pricing
+    prompt = prompt_tokens or 0
+    completion = completion_tokens or 0
+    cost = (prompt / 1_000_000) * input_rate + (completion / 1_000_000) * output_rate
+    return round(cost, 8)
+
+
+def now_perf() -> float:
+    """Return a high-resolution performance counter (seconds)."""
+    return time.perf_counter()
+
+
+def ms_since(start: float) -> int:
+    """Return whole milliseconds elapsed since a :func:`now_perf` timestamp."""
+    return int((time.perf_counter() - start) * 1000)
+
+
+# -----------------------------------------------------------------------------
+# F8 - Cache key
+# -----------------------------------------------------------------------------
+def build_cache_key(
+    query: str,
+    filters: Optional[Dict[str, Any]] = None,
+    config_id: Optional[str] = None,
+) -> str:
+    """Build a stable cache key from a normalized query + filters + config.
+
+    The query is lowercased and whitespace-collapsed, filters are serialised
+    with sorted keys, and the active config id is included, so that equivalent
+    requests map to the same key. The composite is hashed (SHA-256) to keep keys
+    bounded in size.
+
+    Args:
+        query: The user query (before or after rewriting - caller's choice).
+        filters: Optional F3 filter dict.
+        config_id: Optional active retrieval config id.
+
+    Returns:
+        A 64-char hex digest usable as a cache key.
+    """
+    norm_query = re.sub(r"\s+", " ", (query or "").strip().lower())
+    # sort_keys makes {a,b} and {b,a} identical; default=str tolerates dates/UUIDs.
+    norm_filters = json.dumps(filters or {}, sort_keys=True, default=str)
+    norm_config = str(config_id) if config_id is not None else "default"
+    composite = f"{norm_query}||{norm_filters}||{norm_config}"
+    return hashlib.sha256(composite.encode("utf-8")).hexdigest()
+
+
+# Default number of cached responses; overridable via the CACHE_MAXSIZE env var.
+DEFAULT_CACHE_MAXSIZE = 256
+
+
+class ResponseCache:
+    """A thread-safe, size-bounded LRU cache for query responses (F8).
+
+    Used to skip retrieval + generation for repeated queries. Values are
+    deep-copied on both set and get so neither the caller nor the cache can
+    mutate the other's data. Least-recently-used entries are evicted once the
+    cache exceeds ``maxsize``.
+    """
+
+    def __init__(self, maxsize: int = DEFAULT_CACHE_MAXSIZE) -> None:
+        """Create a cache holding up to ``maxsize`` entries.
+
+        Raises:
+            ValueError: If ``maxsize`` is not a positive integer.
+        """
+        if not isinstance(maxsize, int) or maxsize <= 0:
+            raise ValueError(f"maxsize must be a positive integer, got {maxsize!r}")
+        self._maxsize = maxsize
+        self._store: "OrderedDict[str, Any]" = OrderedDict()
+        self._lock = threading.Lock()
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: str) -> Optional[Any]:
+        """Return a deep copy of the cached value, or ``None`` on a miss.
+
+        A hit refreshes the entry's recency (moves it to most-recent).
+        """
+        with self._lock:
+            if key in self._store:
+                self._store.move_to_end(key)  # mark as most-recently used
+                self._hits += 1
+                return copy.deepcopy(self._store[key])
+            self._misses += 1
+            return None
+
+    def set(self, key: str, value: Any) -> None:
+        """Store a deep copy of ``value`` under ``key``, evicting LRU if needed."""
+        with self._lock:
+            if key in self._store:
+                self._store.move_to_end(key)
+            self._store[key] = copy.deepcopy(value)
+            # Evict least-recently-used entries until within budget.
+            while len(self._store) > self._maxsize:
+                evicted_key, _ = self._store.popitem(last=False)
+                log.debug("Cache evicted LRU entry %s", evicted_key[:12])
+
+    def clear(self) -> None:
+        """Empty the cache (does not reset hit/miss counters)."""
+        with self._lock:
+            self._store.clear()
+
+    def stats(self) -> Dict[str, int]:
+        """Return ``{size, maxsize, hits, misses}`` for observability."""
+        with self._lock:
+            return {
+                "size": len(self._store),
+                "maxsize": self._maxsize,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+
+@lru_cache(maxsize=1)
+def get_response_cache() -> ResponseCache:
+    """Return the process-wide response cache singleton (F8).
+
+    Size comes from ``CACHE_MAXSIZE`` (env) or :data:`DEFAULT_CACHE_MAXSIZE`.
+    An invalid/non-positive value falls back to the default with a warning.
+    """
+    raw = os.getenv("CACHE_MAXSIZE")
+    maxsize = DEFAULT_CACHE_MAXSIZE
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                maxsize = parsed
+            else:
+                log.warning("CACHE_MAXSIZE %r <= 0; using default %d", raw, DEFAULT_CACHE_MAXSIZE)
+        except ValueError:
+            log.warning("CACHE_MAXSIZE %r is not an integer; using default %d", raw, DEFAULT_CACHE_MAXSIZE)
+    log.info("Response cache initialised (maxsize=%d)", maxsize)
+    return ResponseCache(maxsize=maxsize)
 
 
 # -----------------------------------------------------------------------------

@@ -21,6 +21,8 @@
 #    * run_migration() / get_table_columns() / get_indexes() -> schema helpers
 #    * ingest_document()            -> full transactional ingestion pipeline
 #      (delegates extract/chunk/embed to helper, then bulk-inserts chunks)
+#    * similarity_search() / hybrid_retrieval() -> Phase 2 retrieval
+#    * insert_query() / insert_feedback() / get_query() -> Phase 2 writes
 # =============================================================================
 
 from __future__ import annotations
@@ -30,9 +32,10 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import psycopg2
 from psycopg2 import OperationalError
+from psycopg2 import errors as pg_errors
 from psycopg2 import pool as pg_pool
 from psycopg2.extensions import connection as PgConnection
-from psycopg2.extras import execute_values
+from psycopg2.extras import Json, execute_values
 
 import helper
 from helper import get_logger, load_settings
@@ -632,3 +635,385 @@ def similarity_search(
         corpus,
     )
     return results
+
+
+def get_ingestion_stats() -> Dict[str, Any]:
+    """Return document/chunk counts and database size for Phase 1 verification.
+
+    Returns:
+        A dict with document counts by status, total chunk count, and the
+        database size (bytes + MB) for the Supabase free-tier 500 MB check.
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    count(*)                                        AS total,
+                    count(*) FILTER (WHERE status = 'indexed')      AS indexed,
+                    count(*) FILTER (WHERE status = 'failed')       AS failed,
+                    count(*) FILTER (WHERE status = 'pending')      AS pending
+                FROM documents;
+                """
+            )
+            d_total, d_indexed, d_failed, d_pending = cur.fetchone()
+
+            cur.execute("SELECT count(*) FROM chunks;")
+            c_total = cur.fetchone()[0]
+
+            cur.execute("SELECT pg_database_size(current_database());")
+            db_size = cur.fetchone()[0]
+
+    return {
+        "documents_total": d_total,
+        "documents_indexed": d_indexed,
+        "documents_failed": d_failed,
+        "documents_pending": d_pending,
+        "chunks_total": c_total,
+        "db_size_bytes": db_size,
+        "db_size_mb": round(db_size / 1024 / 1024, 2),
+    }
+
+
+# -----------------------------------------------------------------------------
+# Hybrid retrieval (pgvector semantic + Postgres full-text keyword) - Phase 2
+# -----------------------------------------------------------------------------
+# Allowed F3 filter fields, mapped to their SQL condition. Only these keys are
+# ever turned into SQL (a whitelist) - values are always passed as bound
+# parameters, so this is safe from injection.
+_RETRIEVAL_FILTERS = {
+    "corpus": "c.corpus = %(corpus)s",
+    "file_type": "d.file_type = %(file_type)s",
+    "date_from": "d.created_at >= %(date_from)s",
+    "date_to": "d.created_at <= %(date_to)s",
+}
+
+
+def _build_retrieval_filters(filters: Optional[Dict[str, Any]]) -> tuple:
+    """Build the optional F3 filter SQL fragment + bound params.
+
+    Args:
+        filters: Optional dict with any of ``corpus``, ``file_type``,
+            ``date_from``, ``date_to`` (unknown keys are ignored; None/empty
+            values are skipped).
+
+    Returns:
+        ``(clause, params)`` where ``clause`` is either "" or begins with
+        " AND ..." so it can be appended to a WHERE clause.
+    """
+    conditions: List[str] = []
+    params: Dict[str, Any] = {}
+    if filters:
+        for field, condition in _RETRIEVAL_FILTERS.items():
+            value = filters.get(field)
+            if value:  # skip None / empty values -> NULL means "no filter"
+                conditions.append(condition)
+                params[field] = value
+    clause = (" AND " + " AND ".join(conditions)) if conditions else ""
+    return clause, params
+
+
+def hybrid_retrieval(
+    query_embedding: List[float],
+    query_text: str,
+    *,
+    filters: Optional[Dict[str, Any]] = None,
+    limit_per_side: int = 30,
+) -> List[Dict[str, Any]]:
+    """Retrieve candidate chunks by BOTH semantic and keyword search (F3-aware).
+
+    Runs two CTEs in one round-trip:
+      * ``semantic`` - pgvector cosine nearest neighbours (top ``limit_per_side``)
+      * ``keyword``  - Postgres full-text ``ts_rank`` matches (top ``limit_per_side``)
+    then FULL OUTER JOINs them on ``chunk_id`` so each returned candidate carries
+    a ``sem_score`` and/or ``kw_score`` (whichever side found it). The application
+    layer (helper.fuse_candidates) then fuses + re-ranks these.
+
+    Args:
+        query_embedding: 384-dim query vector (from helper.embed_text).
+        query_text: Raw query text for keyword search (empty -> semantic only).
+        filters: Optional F3 filters (corpus / file_type / date range).
+        limit_per_side: Max candidates per search side (default 30).
+
+    Returns:
+        A list of candidate dicts with ``chunk_id``, ``doc_id``, ``content``,
+        ``filename``, ``page_number``, ``corpus``, ``sem_score``, ``kw_score``.
+        Empty list if nothing matches.
+
+    Raises:
+        ValueError: If ``query_embedding`` is empty or ``limit_per_side`` <= 0.
+        psycopg2.Error: On a database failure (e.g. a bad date filter value).
+    """
+    if not query_embedding:
+        raise ValueError("hybrid_retrieval requires a non-empty query_embedding")
+    if limit_per_side <= 0:
+        raise ValueError(f"limit_per_side must be positive, got {limit_per_side}")
+
+    filter_clause, filter_params = _build_retrieval_filters(filters)
+    params: Dict[str, Any] = {
+        "qvec": _vector_literal(query_embedding),
+        "qtext": query_text or "",
+        "limit_per_side": limit_per_side,
+    }
+    params.update(filter_params)
+
+    # The whitelisted filter_clause contains only static condition strings; all
+    # user values are bound parameters, so the f-string is injection-safe.
+    sql = f"""
+        WITH semantic AS (
+            SELECT c.chunk_id, c.doc_id, c.content, c.filename, c.page_number, c.corpus,
+                   1 - (c.embedding <=> %(qvec)s::vector) AS sem_score
+            FROM chunks c
+            JOIN documents d ON d.doc_id = c.doc_id
+            WHERE TRUE{filter_clause}
+            ORDER BY c.embedding <=> %(qvec)s::vector
+            LIMIT %(limit_per_side)s
+        ),
+        keyword AS (
+            SELECT c.chunk_id, c.doc_id, c.content, c.filename, c.page_number, c.corpus,
+                   ts_rank(c.fts, plainto_tsquery('english', %(qtext)s)) AS kw_score
+            FROM chunks c
+            JOIN documents d ON d.doc_id = c.doc_id
+            WHERE c.fts @@ plainto_tsquery('english', %(qtext)s){filter_clause}
+            ORDER BY kw_score DESC
+            LIMIT %(limit_per_side)s
+        )
+        SELECT
+            COALESCE(s.chunk_id, k.chunk_id)         AS chunk_id,
+            COALESCE(s.doc_id, k.doc_id)             AS doc_id,
+            COALESCE(s.content, k.content)           AS content,
+            COALESCE(s.filename, k.filename)         AS filename,
+            COALESCE(s.page_number, k.page_number)   AS page_number,
+            COALESCE(s.corpus, k.corpus)             AS corpus,
+            s.sem_score,
+            k.kw_score
+        FROM semantic s
+        FULL OUTER JOIN keyword k ON s.chunk_id = k.chunk_id
+        ORDER BY COALESCE(s.sem_score, 0) DESC, COALESCE(k.kw_score, 0) DESC;
+    """
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+    except Exception as exc:
+        log.error("hybrid_retrieval query failed: %s", exc)
+        raise
+
+    results = [
+        {
+            "chunk_id": str(row[0]),
+            "doc_id": str(row[1]),
+            "content": row[2],
+            "filename": row[3],
+            "page_number": row[4],
+            "corpus": row[5],
+            "sem_score": float(row[6]) if row[6] is not None else None,
+            "kw_score": float(row[7]) if row[7] is not None else None,
+        }
+        for row in rows
+    ]
+    log.debug(
+        "hybrid_retrieval: %d candidate(s) (limit_per_side=%d, filters=%s)",
+        len(results),
+        limit_per_side,
+        filters,
+    )
+    return results
+
+
+# -----------------------------------------------------------------------------
+# Query & feedback persistence (Phase 2)
+# -----------------------------------------------------------------------------
+# Column order for reading a queries row back as a JSON-safe dict.
+_QUERY_COLUMNS = (
+    "query_id",
+    "question",
+    "rewritten_query",
+    "filters",
+    "answer",
+    "refused",
+    "citations",
+    "top_score",
+    "retrieval_ms",
+    "rerank_ms",
+    "generation_ms",
+    "total_ms",
+    "est_tokens",
+    "est_cost_usd",
+    "cache_hit",
+    "config_id",
+    "created_at",
+)
+
+
+def _row_to_query(row: tuple) -> Dict[str, Any]:
+    """Convert a queries row tuple into a JSON-serialisable dict.
+
+    psycopg2 already decodes the jsonb ``filters``/``citations`` columns into
+    Python objects; here we normalise the UUID, timestamp, and numeric types.
+    """
+    query = dict(zip(_QUERY_COLUMNS, row))
+    query["query_id"] = str(query["query_id"])
+    if query.get("config_id") is not None:
+        query["config_id"] = str(query["config_id"])
+    if query.get("created_at") is not None:
+        query["created_at"] = query["created_at"].isoformat()
+    if query.get("est_cost_usd") is not None:
+        query["est_cost_usd"] = float(query["est_cost_usd"])
+    if query.get("top_score") is not None:
+        query["top_score"] = float(query["top_score"])
+    return query
+
+
+def insert_query(
+    *,
+    question: str,
+    rewritten_query: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    answer: Optional[str] = None,
+    refused: bool = False,
+    citations: Optional[List[Dict[str, Any]]] = None,
+    top_score: Optional[float] = None,
+    retrieval_ms: Optional[int] = None,
+    rerank_ms: Optional[int] = None,
+    generation_ms: Optional[int] = None,
+    total_ms: Optional[int] = None,
+    est_tokens: Optional[int] = None,
+    est_cost_usd: Optional[float] = None,
+    cache_hit: bool = False,
+    config_id: Optional[str] = None,
+) -> str:
+    """Insert one row into ``queries`` and return its ``query_id``.
+
+    Records everything the RAG pipeline produced: F1 rewrite, F3 filters, the
+    answer (NULL when the F2 refusal fired), F4 citations, F5 timings/cost, and
+    the F8 cache flag. ``filters`` and ``citations`` are stored as jsonb.
+
+    Args:
+        question: The raw user question (required, non-empty).
+        (all other args): The corresponding queries columns; None -> SQL NULL.
+
+    Returns:
+        The new ``query_id`` as a string.
+
+    Raises:
+        ValueError: If ``question`` is empty/whitespace.
+        psycopg2.Error: On a database failure (transaction rolled back).
+    """
+    if not question or not str(question).strip():
+        raise ValueError("insert_query requires a non-empty question")
+
+    with get_db_connection() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO queries (
+                        question, rewritten_query, filters, answer, refused,
+                        citations, top_score, retrieval_ms, rerank_ms,
+                        generation_ms, total_ms, est_tokens, est_cost_usd,
+                        cache_hit, config_id
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING query_id;
+                    """,
+                    (
+                        question,
+                        rewritten_query,
+                        # None -> SQL NULL; a dict/list -> jsonb via Json adapter.
+                        Json(filters) if filters is not None else None,
+                        answer,
+                        refused,
+                        Json(citations) if citations is not None else None,
+                        top_score,
+                        retrieval_ms,
+                        rerank_ms,
+                        generation_ms,
+                        total_ms,
+                        est_tokens,
+                        est_cost_usd,
+                        cache_hit,
+                        str(config_id) if config_id else None,
+                    ),
+                )
+                query_id = cur.fetchone()[0]
+            conn.commit()
+            log.info(
+                "Inserted query %s (refused=%s, cache_hit=%s)", query_id, refused, cache_hit
+            )
+            return str(query_id)
+        except Exception as exc:
+            conn.rollback()
+            log.error("Failed to insert query: %s", exc)
+            raise
+
+
+def insert_feedback(query_id: str, rating: str, comment: Optional[str] = None) -> str:
+    """Insert one thumbs up/down feedback row (F7) and return its id.
+
+    Args:
+        query_id: The query being rated (must exist).
+        rating: ``'up'`` or ``'down'``.
+        comment: Optional free-text comment.
+
+    Returns:
+        The new ``feedback_id`` as a string.
+
+    Raises:
+        ValueError: If ``rating`` is invalid, or ``query_id`` is malformed /
+            does not reference an existing query.
+        psycopg2.Error: On any other database failure.
+    """
+    if rating not in ("up", "down"):
+        raise ValueError(f"rating must be 'up' or 'down', got {rating!r}")
+
+    with get_db_connection() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO feedback (query_id, rating, comment)
+                    VALUES (%s, %s, %s)
+                    RETURNING feedback_id;
+                    """,
+                    (str(query_id), rating, comment),
+                )
+                feedback_id = cur.fetchone()[0]
+            conn.commit()
+            log.info("Inserted feedback %s for query %s (%s)", feedback_id, query_id, rating)
+            return str(feedback_id)
+        except (pg_errors.ForeignKeyViolation, pg_errors.InvalidTextRepresentation) as exc:
+            # Edge cases: query_id does not exist, or is not a valid UUID.
+            conn.rollback()
+            raise ValueError(f"query_id {query_id!r} is invalid or does not exist") from exc
+        except Exception as exc:
+            conn.rollback()
+            log.error("Failed to insert feedback: %s", exc)
+            raise
+
+
+def get_query(query_id: str) -> Optional[Dict[str, Any]]:
+    """Return a single query row by id (JSON-safe dict), or ``None``."""
+    columns = ", ".join(_QUERY_COLUMNS)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {columns} FROM queries WHERE query_id = %s;", (str(query_id),))
+            row = cur.fetchone()
+    return _row_to_query(row) if row else None
+
+
+def list_queries(limit: int = 50) -> List[Dict[str, Any]]:
+    """Return recent query rows (newest first) as JSON-safe dicts."""
+    if limit <= 0:
+        raise ValueError(f"limit must be positive, got {limit}")
+    columns = ", ".join(_QUERY_COLUMNS)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {columns} FROM queries ORDER BY created_at DESC LIMIT %s;",
+                (limit,),
+            )
+            rows = cur.fetchall()
+    return [_row_to_query(row) for row in rows]

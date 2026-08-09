@@ -1,6 +1,6 @@
 # =============================================================================
 #  Self-Improving RAG Pipeline
-#  Phase 1 - Foundation & Document Ingestion
+#  Phases 1-2 - Ingestion + RAG Core Pipeline
 #  File   : main.py
 #  Layer  : MAIN   (API endpoints / application entry point)
 # -----------------------------------------------------------------------------
@@ -10,31 +10,36 @@
 #  immediately hands control to the controller layer; it contains no business
 #  logic or database access of its own.
 #
-#  It also owns the application lifecycle: the database connection pool is
-#  created on startup and closed on shutdown via an ASGI lifespan handler.
+#  It also owns the application lifecycle (ASGI lifespan): the DB connection
+#  pool is created on startup, the embedding model / cross-encoder re-ranker /
+#  Groq client are warm-loaded, and the pool is closed on shutdown.
 #
-#  Endpoints:
+#  Endpoints (this file contains API endpoints + app setup ONLY; all validation
+#  lives in controller.py, all DB access in database.py, all utilities in
+#  helper.py):
 #    * GET  /                 -> basic API metadata (liveness).
-#    * GET  /health           -> Phase 1 prerequisite status.
-#    * POST /upload           -> ingest a document (file + corpus).
-#    * GET  /documents        -> list ingested documents.
-#    * GET  /documents/{id}   -> fetch one document by id.
-#    * `python main.py`       -> run the prerequisite check once from the CLI.
+#    * GET  /health           -> prerequisite status.
+#    * POST /upload           -> ingest a document (file + corpus).      [P1]
+#    * GET  /documents        -> list ingested documents.                [P1]
+#    * GET  /documents/{id}   -> fetch one document by id.               [P1]
+#    * POST /query            -> run the RAG pipeline for a question.    [P2]
+#    * POST /feedback         -> record thumbs up/down for a query (F7). [P2]
 # =============================================================================
 
 from __future__ import annotations
 
-import sys
 from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 import controller
 import database
 import helper
-from helper import get_embedding_model, get_logger
+from helper import get_cross_encoder, get_embedding_model, get_groq_client, get_logger
 
 log = get_logger(__name__)
 
@@ -47,14 +52,14 @@ ALLOWED_ORIGINS = ["http://localhost:5173"]
 async def lifespan(_app: FastAPI):
     """Manage startup/shutdown resources for the application.
 
-    On startup the database connection pool is created and the embedding model
-    is warm-loaded (so the first upload request is not penalised by a cold
-    model load). On shutdown the pool is closed.
+    On startup the database connection pool is created and the heavy singletons
+    (embedding model, cross-encoder re-ranker, Groq client) are warm-loaded so
+    the first /query request is not penalised by a cold load. On shutdown the
+    pool is closed.
 
-    Both startup steps are best-effort: if the database is unreachable or the
-    model fails to load, we log the error but still let the app boot, so
-    ``GET /health`` can report the problem instead of the server failing to
-    start.
+    Every startup step is best-effort: if the database is unreachable or a model
+    fails to load, we log the error but still let the app boot, so ``GET /health``
+    can report the problem instead of the server failing to start.
     """
     # --- startup ---
     try:
@@ -67,6 +72,18 @@ async def lifespan(_app: FastAPI):
         get_embedding_model()
     except Exception as exc:  # noqa: BLE001 - never block startup on model issues
         log.error("Embedding model load failed at startup (continuing): %s", exc)
+
+    try:
+        # Warm-load the cross-encoder re-ranker (Phase 2).
+        get_cross_encoder()
+    except Exception as exc:  # noqa: BLE001
+        log.error("Cross-encoder load failed at startup (continuing): %s", exc)
+
+    try:
+        # Warm-init the Groq client (Phase 2) so the first generation is fast.
+        get_groq_client()
+    except Exception as exc:  # noqa: BLE001
+        log.error("Groq client init failed at startup (continuing): %s", exc)
 
     yield
 
@@ -184,26 +201,86 @@ def get_document(doc_id: str) -> dict:
     return result
 
 
-def _run_cli_check() -> int:
-    """Run the prerequisite check once and print a readable summary.
+# -----------------------------------------------------------------------------
+# Phase 2 request models
+# -----------------------------------------------------------------------------
+class QueryRequest(BaseModel):
+    """Request body for ``POST /query`` (the RAG pipeline)."""
 
-    Returns:
-        Process exit code: ``0`` if all checks passed, ``1`` otherwise.
+    question: str = Field(..., description="The user question")
+    filters: Optional[Dict[str, Any]] = Field(
+        default=None, description="F3 filters: corpus / file_type / date_from / date_to"
+    )
+    rewrite_enabled: bool = Field(default=False, description="F1: enable query rewriting / HyDE")
+    rewrite_method: str = Field(default="rewrite", description="'rewrite' or 'hyde'")
+    alpha: float = Field(default=helper.DEFAULT_ALPHA, description="Semantic vs keyword weight [0,1]")
+    top_k: int = Field(default=controller.DEFAULT_TOP_K, description="Chunks kept after re-ranking")
+    threshold: float = Field(
+        default=controller.DEFAULT_RERANK_THRESHOLD, description="F2 refusal threshold"
+    )
+    config_id: Optional[str] = Field(default=None, description="Active retrieval config (Phase 5)")
+    use_cache: bool = Field(default=True, description="F8: read/write the response cache")
+    history: Optional[List[Dict[str, Any]]] = Field(
+        default=None, description="Prior turns for sliding-window conversation memory"
+    )
+
+
+class FeedbackRequest(BaseModel):
+    """Request body for ``POST /feedback`` (F7)."""
+
+    query_id: str = Field(..., description="The query being rated")
+    rating: str = Field(..., description="'up' or 'down'")
+    comment: Optional[str] = Field(default=None, description="Optional free-text comment")
+
+
+# -----------------------------------------------------------------------------
+# Phase 2 endpoints
+# -----------------------------------------------------------------------------
+@app.post("/query", tags=["rag"])
+def query(request: QueryRequest) -> JSONResponse:
+    """Run the full RAG pipeline for a question.
+
+    Delegates to :func:`controller.run_query`. A refusal (F2) is a successful
+    response (HTTP 200, ``refused: true``). Status-code mapping on failure:
+    validation -> 400, generation (LLM) -> 502, anything else -> 500.
     """
-    log.info("Running Phase 1 prerequisite verification...")
-    report = controller.verify_prerequisites()
+    result = controller.run_query(
+        request.question,
+        filters=request.filters,
+        rewrite_enabled=request.rewrite_enabled,
+        rewrite_method=request.rewrite_method,
+        alpha=request.alpha,
+        top_k=request.top_k,
+        threshold=request.threshold,
+        config_id=request.config_id,
+        use_cache=request.use_cache,
+        history=request.history,
+    )
 
-    print("\n=== Phase 1 Prerequisite Check ===")
-    for check in report["checks"]:
-        symbol = "PASS" if check["passed"] else "FAIL"
-        print(f"  [{symbol}] {check['name']:<16} {check['message']}")
-    print("==================================")
-    print("RESULT:", "ALL PREREQUISITES MET" if report["ok"] else "PREREQUISITES NOT MET")
-    print()
+    if result.get("ok"):
+        return JSONResponse(status_code=200, content=result)
 
-    return 0 if report["ok"] else 1
+    stage = result.get("stage")
+    detail = result.get("error", "query pipeline failed")
+    if stage == "validation":
+        raise HTTPException(status_code=400, detail=detail)
+    if stage == "generation":
+        raise HTTPException(status_code=502, detail=detail)  # upstream LLM failure
+    raise HTTPException(status_code=500, detail=detail)
 
 
-if __name__ == "__main__":
-    # Allows: `python main.py`  for a quick, server-less verification.
-    sys.exit(_run_cli_check())
+@app.post("/feedback", tags=["rag"])
+def feedback(request: FeedbackRequest) -> dict:
+    """Record a thumbs up/down rating for a query (F7).
+
+    Delegates to :func:`controller.submit_feedback`. Status mapping: invalid
+    input -> 400, unknown query -> 404, unexpected error -> 500.
+    """
+    result = controller.submit_feedback(request.query_id, request.rating, request.comment)
+    if result.get("ok"):
+        return result
+    if result.get("invalid"):
+        raise HTTPException(status_code=400, detail=result["error"])
+    if result.get("not_found"):
+        raise HTTPException(status_code=404, detail=result["error"])
+    raise HTTPException(status_code=500, detail=result.get("error", "Internal error"))

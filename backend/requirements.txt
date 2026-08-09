@@ -1,5 +1,6 @@
 # ============================================================================
-#  BACKEND DEPENDENCIES  —  Phase 0 (Setup) + Phase 1 (Document Ingestion)
+#  BACKEND DEPENDENCIES  —  Phase 0 (Setup) + Phase 1 (Ingestion)
+#                          + Phase 2 (RAG Core Pipeline)
 #  Self-Improving RAG Pipeline
 # ----------------------------------------------------------------------------
 #  REQUIRES PYTHON 3.11  (newer versions lack pre-built wheels for some libs
@@ -33,3 +34,9 @@ pandas                  # Reads .csv files (and general data wrangling)
 
 # ---- Phase 1: Embeddings ---------------------------------------------------
 sentence-transformers   # Local embedder all-MiniLM-L6-v2 (384-dim, free)
+                        # Also provides CrossEncoder for the Phase 2 re-ranker
+                        # (cross-encoder/ms-marco-MiniLM-L-6-v2) — no new dep needed
+
+# ---- Phase 2: RAG core pipeline --------------------------------------------
+groq                    # Groq LLM API client — answer generation + query rewrite
+tenacity                # Retry/backoff helper for Groq's 30 req/min rate limit
